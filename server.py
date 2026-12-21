@@ -4,7 +4,7 @@
   python3 server.py                 # http://127.0.0.1:8787
 
 - Lists open Grok Build sessions (workspaces with agent tabs).
-- Details (down arrow): expands agent-tab prompts only.
+- Session name or chevron: toggles agent details without launching the IDE.
 - Open in Grok Build: jumps to that folder in the Agent Window.
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from uuid import uuid4
 
 HOME = Path.home()
 CURSOR_USER = HOME / "Library/Application Support/Cursor/User"
@@ -163,6 +164,12 @@ def composer_header(con: sqlite3.Connection | None, composer_id: str) -> dict:
         return {}
 
 
+def agent_state(header):
+    if header.get("hasBlockingPendingActions") or header.get("hasPendingPlan"):
+        return "waiting"
+    return "running" if header.get("unfinishedRunAt") else "idle"
+
+
 def agent_snapshot() -> dict | None:
     """Read all top-level agent states independently of board filters and open tabs."""
     con = open_ro(GLOBAL_DB)
@@ -180,13 +187,7 @@ def agent_snapshot() -> dict | None:
                 continue
             if not isinstance(header, dict) or header.get("isDraft"):
                 continue
-            if header.get("hasBlockingPendingActions") or header.get("hasPendingPlan"):
-                state = "waiting"
-            elif header.get("unfinishedRunAt"):
-                state = "running"
-            else:
-                state = "idle"
-            states[cid] = (state, wid, header.get("name") or cid[:8])
+            states[cid] = (agent_state(header), wid, header.get("name") or cid[:8])
     except sqlite3.Error:
         return None  # A busy db is not a batch of completed runs.
     finally:
@@ -198,9 +199,9 @@ def agent_events(previous, current):
     for cid, (state, wid, name) in current.items():
         before = previous.get(cid, (None,))[0]
         if state == "waiting" and before != "waiting":
-            yield "Needs your input", wid, name
+            yield cid, "Needs your input", wid, name
         elif state == "idle" and before == "running":
-            yield "Agent finished", wid, name
+            yield cid, "Agent finished", wid, name
 
 
 def notify(title, message):
@@ -224,6 +225,22 @@ class AgentAlerts:
         self.lock = threading.Lock()
         self.previous = None
         self.error = False
+        self.unread = {}
+
+    def by_workspace(self):
+        grouped = {}
+        with self.lock:
+            for cid, (wid, alert) in self.unread.items():
+                grouped.setdefault(wid, {})[cid] = alert
+        return grouped
+
+    def dismiss(self, alert_id):
+        # A click from a stale browser tab must not clear a later notification.
+        with self.lock:
+            for cid, (_, alert) in self.unread.items():
+                if alert["id"] == alert_id:
+                    del self.unread[cid]
+                    return
 
     def configure(self, enabled):
         with self.lock:
@@ -250,7 +267,7 @@ class AgentAlerts:
             self.error = False
             if previous is None:
                 return  # Baseline on startup; don't replay old approvals.
-        for reason, wid, name in agent_events(previous, current):
+        for cid, reason, wid, name in agent_events(previous, current):
             if self.previous is not current:
                 break  # Switched off while delivering a batch.
             try:
@@ -260,6 +277,12 @@ class AgentAlerts:
                 session = "Grok Build"
             if not notify(f"{reason} · {session}", word_clip(name)):
                 self.error = True
+                continue
+            with self.lock:
+                self.unread[cid] = (wid, {
+                    "id": uuid4().hex, "at": time.time(),
+                    "kind": "input" if current[cid][0] == "waiting" else "finished",
+                })
 
     def run(self):
         while True:
@@ -309,10 +332,11 @@ def open_window_paths() -> set[str]:
 
 
 def iter_open_workspaces(history=False, workspace_id=None) -> list[dict]:
-    """Include workspaces without selected tabs only for global searches."""
+    """Keep notifying chats visible even if their tabs have since closed."""
     out: list[dict] = []
     if not WS_ROOT.is_dir():
         return out
+    unread = alerts.by_workspace()
     for d in WS_ROOT.iterdir():
         if workspace_id is not None and d.name != workspace_id:
             continue
@@ -340,13 +364,15 @@ def iter_open_workspaces(history=False, workspace_id=None) -> list[dict]:
                 pass
             finally:
                 con.close()
-        selected = cdata.get("selectedComposerIds") or []
+        notices = unread.get(d.name, {})
+        selected = list(dict.fromkeys([*(cdata.get("selectedComposerIds") or []), *notices]))
         if selected or history:
             out.append({
                 "workspace_id": d.name,
                 "path": fs,
                 "session": session_name_from_uri(fs),
                 "selected": selected,
+                "alerts": notices,
                 "focused": cdata.get("lastFocusedComposerIds") or [],
                 "project_dir": project_dir_for_workspace(fs),
                 "current": _is_current(fs),
@@ -386,7 +412,8 @@ def build_agents(ws: dict, gcon: sqlite3.Connection | None, query="", summary=Fa
                 continue
         updated_s = max(_ms_to_s(hdr.get("lastUpdatedAt")), t_mtime or 0)
         age = time.time() - updated_s
-        agent = {"live": age < 15 * 60, "updated_at": updated_s, "match_count": len(matches)}
+        agent = {"live": age < 15 * 60, "updated_at": updated_s, "match_count": len(matches),
+                 "alert": ws.get("alerts", {}).get(cid)}
         if not summary:
             agent.update({
                 "id": cid, "name": name,
@@ -397,8 +424,13 @@ def build_agents(ws: dict, gcon: sqlite3.Connection | None, query="", summary=Fa
             })
         agents.append(agent)
     if not summary:
-        agents.sort(key=lambda a: (not a["match_count"], not a["focused"], -a["updated_at"], a["id"]))
+        agents.sort(key=lambda a: (-(a["alert"] or {}).get("at", 0), not a["match_count"],
+                                   not a["focused"], -a["updated_at"], a["id"]))
     return agents
+
+
+def alert_summary(notices):
+    return {"alert_count": len(notices), "last_alert": max((a["at"] for a in notices), default=0)}
 
 
 def session_index(include_all: bool = False, query: str = "") -> dict:
@@ -410,21 +442,9 @@ def session_index(include_all: bool = False, query: str = "") -> dict:
     try:
         for ws in raw:
             is_open = ws["path"].rstrip("/") in open_paths or ws["current"]
-            if not query and not include_all and open_paths and not is_open:
+            if not query and not include_all and open_paths and not is_open and not ws["alerts"]:
                 continue
-            if query:
-                agents = build_agents(ws, gcon, query, summary=True)
-                if agents:
-                    sessions.append({
-                        "workspace_id": ws["workspace_id"], "session": ws["session"],
-                        "path": ws["path"], "current": ws["current"], "saved": not is_open,
-                        "agent_count": len(agents),
-                        "match_count": sum(a["match_count"] for a in agents),
-                        "live_count": sum(a["live"] for a in agents),
-                        "updated_at": max(a["updated_at"] for a in agents),
-                    })
-                continue
-            # Normal polling only reads timestamps, never historical prompt bodies.
+            # An old search match must not make an active session look inactive.
             live_n = 0
             newest = 0.0
             for cid in ws["selected"]:
@@ -439,12 +459,27 @@ def session_index(include_all: bool = False, query: str = "") -> dict:
                 newest = max(newest, updated_s)
                 if time.time() - updated_s < 15 * 60:
                     live_n += 1
+            if query:
+                agents = build_agents(ws, gcon, query, summary=True)
+                if agents:
+                    sessions.append({
+                        "workspace_id": ws["workspace_id"], "session": ws["session"],
+                        "path": ws["path"], "current": ws["current"], "saved": not is_open,
+                        "agent_count": len(agents),
+                        **alert_summary([a["alert"] for a in agents if a["alert"]]),
+                        "match_count": sum(a["match_count"] for a in agents),
+                        "live_count": sum(a["live"] for a in agents),
+                        "updated_at": max(newest, max(a["updated_at"] for a in agents)),
+                    })
+                continue
             sessions.append(
                 {
                     "workspace_id": ws["workspace_id"],
                     "session": ws["session"],
                     "path": ws["path"],
                     "current": ws["current"],
+                    "saved": bool(open_paths) and not is_open,
+                    **alert_summary(ws["alerts"].values()),
                     "agent_count": len(ws["selected"]),
                     "live_count": live_n,
                     "updated_at": newest,
@@ -457,7 +492,7 @@ def session_index(include_all: bool = False, query: str = "") -> dict:
             gcon.close()
 
     sessions.sort(
-        key=lambda s: (not s["current"], -(s["updated_at"] or 0), s["session"])
+        key=lambda s: (-s["last_alert"], not s["current"], -(s["updated_at"] or 0), s["session"])
     )
     return {
         "product": "Grok Build",
@@ -526,7 +561,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Grok Build — Agent board v2</title>
+<title>Grok Build — Agent board v2.1</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="/favicon.svg" />
 <script>
@@ -584,50 +619,56 @@ HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; }
   html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--ink); font-family: var(--sans); }
   [hidden] { display: none !important; }
-  .wrap { max-width: 1120px; margin: auto; padding: 0 28px 48px; }
-  header, .toolbar, .brand, .sync, .actions, .identity, .filters, .search, .activity {
+  .wrap {
+    display: grid; grid-template-columns: clamp(206px, 17vw, 254px) minmax(0, 1fr);
+    height: 100vh; height: 100dvh; min-height: 300px;
+  }
+  .sidebar {
+    display: flex; flex-direction: column; padding: 22px 14px 18px; gap: 24px;
+    background: var(--columns); border-right: 1px solid var(--line); overflow: auto;
+  }
+  .toolbar, .brand, .sync, .actions, .search, .activity, .detail-head {
     display: flex; align-items: center; gap: 8px;
   }
-  header, .toolbar { justify-content: space-between; }
-  header { min-height: 64px; border-bottom: 1px solid var(--line); }
-  .brand { font-weight: 600; letter-spacing: -.02em; }
-  .brand img { width: 32px; height: 32px; margin-left: -5px; }
-  .sync, #counts, .path, .activity, footer, .empty, .loading { color: var(--muted); }
-  .sync, footer { font-size: 13px; }
-  .sync { font-variant-numeric: tabular-nums; margin-left: auto; }
-  #theme { background: var(--panel); min-width: 118px; }
-  #theme svg, #bell.active { color: var(--accent); }
-  .alerts { position: relative; margin-left: 8px; }
-  #bell { background: var(--panel); }
-  #bell.active { background: var(--selected); border-color: var(--accent-line); }
-  #bell:hover { background: var(--hover); }
-  #alert-panel {
-    position: absolute; right: 0; top: calc(100% + 8px); z-index: 2;
-    width: min(326px, calc(100vw - 86px)); padding: 16px; background: var(--panel);
-    border: 1px solid var(--strong-line); border-radius: 12px; box-shadow: 0 10px 30px #0002;
+  .brand { font-size: 18px; font-weight: 620; letter-spacing: -.03em; padding: 0 6px; }
+  .brand img { width: 32px; height: 32px; }
+  .sync, #counts, .path, .activity, .empty, .loading, .side-label, #stamp { color: var(--muted); }
+  .sync, #stamp { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .sync { font-weight: 550; }
+  #stamp { display: block; margin-top: 5px; }
+  .side-label { margin: 0 10px 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; }
+  #settings { padding-top: 18px; border-top: 1px solid var(--line); }
+  #settings-button { display: none; }
+  .sidebar .setting, .filters button {
+    width: 100%; justify-content: flex-start; border: 0; padding: 0 10px; font-size: 14px;
+    gap: 9px; min-height: 39px; text-align: left;
   }
-  #alert-panel p { font-size: 14px; line-height: 1.45; margin: 8px 0 12px; color: var(--muted); }
-  #alert-panel .error { color: var(--error); }
-  #alert-switch { width: 100%; padding: 0; border: none; justify-content: space-between; font-size: 15px; }
-  #alert-switch:hover { background: transparent; color: var(--accent); }
-  #alert-switch span { background: var(--stale); width: 38px; height: 22px; padding: 3px; border-radius: 12px; flex-shrink: 0; }
-  #alert-switch span::after { content: ""; display: block; background: white; width: 16px; height: 16px; border-radius: 50%; }
-  #alert-switch[aria-checked=true] span { background: var(--accent); }
-  #alert-switch[aria-checked=true] span::after { background: var(--panel); transform: translateX(16px); }
-  :root[data-theme="light"] .sun, :root:not([data-theme="light"]) .moon { display: none; }
+  .setting svg { color: var(--muted); }
+  .setting span { background: var(--stale); width: 32px; height: 18px; padding: 3px; margin-left: auto; border-radius: 12px; }
+  .setting span::after { content: ""; display: block; background: white; width: 12px; height: 12px; border-radius: 50%; }
+  .setting[aria-checked=true] span { background: var(--accent); }
+  .setting[aria-checked=true] span::after { background: var(--panel); transform: translateX(14px); }
+  #alert-info, #alert-message { font-size: 13px; line-height: 1.45; margin: 0 10px 8px; color: var(--muted); }
+  #alert-message.error { color: var(--error); }
+  #alert-test { font-size: 13px; margin: 0 0 6px 8px; min-height: 32px; padding-inline: 9px; }
+  .connection { margin-top: auto; padding: 14px 10px 0; border-top: 1px solid var(--line); }
   .sync::before, .activity::before, .status {
     content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--stale);
   }
   .sync.ok::before, .recent::before, .status.live { background: var(--live); }
   .sync.error, .error { color: var(--error); }
   .sync.error::before { background: currentColor; }
-  h1 { font-size: 30px; letter-spacing: -.035em; margin: 26px 0 5px; font-weight: 600; }
-  #counts { font-size: 14px; margin: 0; }
-  .toolbar { margin: 22px 0 14px; gap: 14px; }
+  main {
+    min-width: 0; min-height: 0; display: flex; flex-direction: column;
+    padding: clamp(14px, 2.5vh, 26px) clamp(16px, 2vw, 36px);
+  }
+  h1 { font-size: 25px; letter-spacing: -.035em; margin: 0; font-weight: 600; line-height: 1.2; }
+  #counts { font-size: 13px; margin: 4px 0 0; line-height: 1.35; }
+  .toolbar { justify-content: space-between; gap: 14px; margin-bottom: clamp(12px, 2vh, 20px); }
   svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7;
     stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
-  .search, .filters, button { border: 1px solid var(--line); border-radius: 8px; }
-  .search { width: min(400px, 52%); padding: 0 12px; color: var(--muted); background: var(--panel); }
+  .search, button { border: 1px solid var(--line); border-radius: 8px; }
+  .search { width: min(420px, 49%); flex-shrink: 0; padding: 0 12px; color: var(--muted); background: var(--panel); }
   .search input { width: 100%; min-width: 0; height: 40px; font: inherit; font-size: 14px;
     background: none; border: 0; outline: none; color: var(--ink); }
   .search input::placeholder { color: var(--muted); }
@@ -636,95 +677,169 @@ HTML = r"""<!DOCTYPE html>
   button { min-height: 36px; padding: 0 12px; display: inline-flex; gap: 6px; align-items: center;
     justify-content: center; font: 500 13px var(--sans); white-space: nowrap; cursor: pointer;
     color: var(--control); background: transparent; }
-  button:hover:not(:disabled), #theme:hover { background: var(--hover); border-color: var(--strong-line); }
+  button:hover:not(:disabled) { background: var(--hover); border-color: var(--strong-line); }
   button:disabled { opacity: .6; cursor: wait; }
   button:focus-visible, .search:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .filters { padding: 3px; gap: 2px; background: var(--panel); }
-  .filters button { color: var(--muted); border: 0; border-radius: 5px; min-height: 34px; }
+  .filters { display: grid; gap: 3px; }
+  .filters button { color: var(--control); }
   .filters [aria-pressed=true] { background: var(--selected); color: var(--accent); }
-  .filters span { font-variant-numeric: tabular-nums; font-size: 12px; }
-  .board { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; overflow: hidden; }
-  .columns, .session-head {
-    display: grid; grid-template-columns: minmax(0, 1fr) 48px 104px 260px;
-    gap: 18px; align-items: center; padding: 14px 18px;
+  .filters span { margin-left: auto; font-variant-numeric: tabular-nums; font-size: 13px; }
+  .workspace { display: flex; gap: 14px; min-height: 0; align-items: flex-start; flex: 1; }
+  .board, #inspector {
+    min-width: 0; max-height: 100%; border: 1px solid var(--line); background: var(--panel);
+    border-radius: 12px; overflow: auto; scrollbar-color: var(--strong-line) transparent; scrollbar-width: thin;
   }
-  .columns { background: var(--columns); color: var(--muted); font-size: 12px; font-weight: 500; padding-block: 11px; }
+  .board { flex: 1; container: board / inline-size; }
+  #inspector { width: clamp(325px, 43%, 620px); background: var(--details); }
+  .detail-head {
+    position: sticky; top: 0; z-index: 1; justify-content: space-between;
+    padding: 14px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .detail-head > div { min-width: 0; }
+  .detail-head h2 { overflow-wrap: anywhere; }
+  #close-details { width: 32px; min-height: 32px; padding: 0; flex-shrink: 0; }
+  .columns, .session-head {
+    display: grid; grid-template-columns: minmax(0, 1fr) 42px 96px 192px;
+    gap: 12px; align-items: center; padding: 0 16px;
+  }
+  .columns { position: sticky; top: 0; z-index: 1; background: var(--columns); color: var(--muted);
+    font-size: 12px; font-weight: 550; height: 36px; }
   .columns span:last-child { text-align: right; }
   .session { border-top: 1px solid var(--line); }
-  .session.current { box-shadow: inset 3px 0 var(--accent); background: var(--current); }
-  .identity { gap: 12px; min-width: 0; }
-  .folder { width: 21px; height: 21px; color: var(--muted); }
-  .current .folder, .expanded .folder { color: var(--accent); }
-  .session-name { min-width: 0; }
-  h2 { font-size: 16px; font-weight: 550; margin: 0; letter-spacing: -.015em; overflow-wrap: anywhere; }
-  .current h2::after { content: "Current"; font: 500 12px var(--sans); color: var(--accent); margin-left: 10px; }
-  .path { margin-top: 4px; display: block; font: 12px/1.4 var(--mono);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .expanded .path { white-space: normal; overflow-wrap: anywhere; }
-  .number, .activity { font-size: 14px; font-variant-numeric: tabular-nums; }
+  .session-head { min-height: clamp(40px, calc((100dvh - 150px) / var(--rows, 10)), 60px); padding-block: 4px; }
+  .session.current { background: var(--current); }
+  .session:hover { background: var(--hover); }
+  .session.expanded { box-shadow: inset 3px 0 var(--accent); background: var(--selected); }
+  .identity, .session-name { min-width: 0; }
+  h2 { font-size: 15px; font-weight: 550; margin: 0; letter-spacing: -.015em; }
+  .btn-toggle {
+    width: 100%; min-height: 32px; padding: 0; border: 0; gap: 8px; justify-content: flex-start;
+    text-align: left; font: inherit; letter-spacing: inherit; color: var(--ink); border-radius: 4px;
+  }
+  .btn-toggle:hover:not(:disabled) { background: transparent; color: var(--accent); }
+  .chevron { width: 16px; height: 16px; color: var(--muted); stroke-width: 2; }
+  .btn-toggle:hover .chevron, .current .chevron, .expanded .chevron { color: var(--accent); }
+  .btn-toggle[aria-expanded=true] .chevron { transform: rotate(90deg); }
+  .session-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-title::after { font-size: 12px; font-weight: 500; }
+  .current .session-title::after { content: "Current"; color: var(--accent); }
+  .saved .session-title::after { content: "Saved"; color: var(--muted); }
+  .path { margin-top: 4px; display: block; font: 12px/1.4 var(--mono); overflow-wrap: anywhere; }
+  .number, .activity { font-size: 13px; font-variant-numeric: tabular-nums; }
   .number, .columns span:nth-child(2) { text-align: center; }
   .recent { color: var(--live); }
-  .actions { justify-content: end; }
-  .btn-open { color: var(--accent); border-color: var(--accent-line); }
-  .btn-toggle { min-width: 90px; }
-  .btn-toggle[aria-expanded=true] { color: var(--ink); background: var(--selected); }
-  .btn-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
-  .tabs { border-top: 1px solid var(--line); background: var(--details); padding-inline: 50px 18px; }
+  .actions { justify-content: end; gap: 6px; }
+  .actions button { min-height: 32px; padding-inline: 8px; gap: 5px; border-radius: 6px; }
+  .actions svg { width: 15px; height: 15px; }
+  .btn-open { color: var(--accent); border-color: transparent; }
+  .actions .inactivity { width: 32px; padding: 0; color: var(--error); border: 0; }
+  .actions .inactivity svg { width: 17px; height: 17px; }
+  .actions .inactivity:disabled { visibility: hidden; }
+  .tabs { padding-inline: 16px; }
   .tab {
-    display: grid; grid-template-columns: 8px minmax(0,1fr) auto; gap: 12px;
-    padding: 15px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere;
+    display: grid; grid-template-columns: 7px minmax(0,1fr); gap: 8px;
+    padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere;
   }
   .tab:first-child { border-top: none; }
   .status { margin-top: 7px; }
   .tab-title { font-size: 15px; font-weight: 550; margin: 0 0 4px; }
+  .session-title, .tab-heading { display: flex; align-items: center; gap: 4px 8px; }
+  .tab-heading { margin-bottom: 4px; flex-wrap: wrap; }
+  .tab-heading .tab-title { margin: 0; min-width: 0; }
+  .alert-count, .alert-tag {
+    display: inline-flex; align-items: center; gap: 5px; border-radius: 6px;
+    padding: 3px 7px; font-size: 12px; font-weight: 550; color: var(--accent);
+    background: var(--selected); white-space: nowrap; flex-shrink: 0;
+  }
+  .alert-count svg { width: 14px; height: 14px; }
+  .alert-tag { padding: 0 0 0 8px; color: var(--live); background: var(--current); }
+  .alert-tag.input { color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--details)); }
+  .alert-tag button { min-height: 28px; width: 28px; padding: 0; border: 0; color: inherit; }
+  .alert-tag svg { width: 15px; height: 15px; }
+  .tab.notified { background: color-mix(in srgb, var(--accent) 5%, var(--details));
+    box-shadow: inset 3px 0 var(--accent); margin-left: -12px; padding-left: 12px; }
+  .tab.notified.input { box-shadow: inset 3px 0 var(--error); }
   .mode, .when { font-size: 12px; font-weight: 400; color: var(--muted); }
   .mode { text-transform: capitalize; padding-left: 8px; }
   .focused .mode { color: var(--accent); }
-  .prompt { margin: 0; font-size: 14px; line-height: 1.55; color: var(--prompt); }
-  .match-info { font-size: 12px; color: var(--accent); margin-top: 5px; }
-  .saved h2::after { content: "Saved"; margin-left: 10px; font: 500 12px var(--sans); color: var(--muted); }
+  .prompt { margin: 0; font-size: 14px; line-height: 1.45; color: var(--prompt); }
+  .match-info { display: block; font-size: 12px; color: var(--accent); margin-top: 5px; white-space: normal; }
   .tab summary { cursor: pointer; font-size: 13px; color: var(--accent); padding: 8px 0; }
   .tab details .prompt { border-left: 2px solid var(--accent-line); margin: 6px 0 12px; padding-left: 12px; }
   mark { background: var(--selected); color: var(--accent); font-weight: 600; border-radius: 3px; }
-  .when { white-space: nowrap; margin-top: 2px; }
+  .when { white-space: nowrap; margin-left: auto; }
   .empty, .loading { padding: 22px 0; font-size: 14px; }
   #empty { text-align: center; padding: 36px 12px; }
   #reset { margin-left: 10px; }
-  footer { margin-top: 18px; line-height: 1.5; }
-  @media (max-width: 820px) {
-    .wrap { padding-inline: 16px; }
-    #theme, #bell { min-width: 42px; min-height: 42px; padding: 0; }
-    #theme span, #bell span { display: none; }
-    .alerts { margin-left: 0; }
-    .columns { display: none; }
-    .session:first-child { border-top: 0; }
-    .session-head { grid-template-columns: auto 1fr auto; gap: 12px; padding: 16px; }
-    .identity { grid-column: 1 / -1; }
-    .number::after { content: " tabs"; }
-    .number.single::after { content: " tab"; }
-    .searching .number::after { content: " chats"; }
-    .searching .number.single::after { content: " chat"; }
-    .tabs { padding-inline: 16px; }
+  .board, #inspector { scroll-padding-top: 42px; }
+  #inspector { scroll-padding-top: 94px; }
+  @container board (max-width: 795px) {
+    .columns, .session-head { grid-template-columns: minmax(0, 1fr) 36px 82px 70px; gap: 10px; padding-inline: 12px; }
+    .btn-open span { display: none; }
+    .actions .btn-open { width: 32px; border-color: var(--accent-line); }
+    .actions .btn-open svg { width: 17px; height: 17px; }
   }
-  @media (max-width: 560px) {
-    .wrap { padding-inline: 12px; }
-    .toolbar { flex-direction: column; gap: 10px; margin-top: 16px; }
-    .search, .filters { width: 100%; }
-    .filters button, .actions button { flex: 1; }
-    .search input { font-size: 16px; }
-    kbd, .folder, #stamp { display: none; }
-    h1 { font-size: 26px; margin-top: 18px; }
-    .session-head { padding: 14px; grid-template-columns: auto 1fr; }
-    .actions { grid-column: 1 / -1; }
-    .actions button { min-height: 42px; padding-inline: 6px; }
-    .btn-open { flex-grow: 2 !important; }
-    .number, .activity { font-size: 13px; }
-    .tab { grid-template-columns: 7px minmax(0,1fr); gap: 6px 10px; }
-    .when { grid-column: 2; }
+  @container board (max-width: 580px) {
+    .columns, .session-head { grid-template-columns: minmax(0, 1fr) 32px 76px 70px; gap: 7px; padding-inline: 10px; }
+    .btn-toggle, .session-title { gap: 5px; }
+    .identity { font-size: 14px; }
+    .session-title::after { display: none; }
+    .current .session-label { color: var(--accent); }
+    .alert-count { padding: 3px 5px; }
+    .alert-count svg { display: none; }
+  }
+  @container board (max-width: 430px) {
+    .columns, .session-head { grid-template-columns: minmax(0, 1fr) 30px 82px; }
+    .columns span:nth-child(3), .activity { display: none; }
+    .btn-toggle, .actions .btn-open { min-height: 38px; }
+    .actions .btn-open, .actions .inactivity { width: 38px; min-height: 38px; }
+  }
+  @media (max-width: 920px) {
+    .wrap { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+    .sidebar { position: relative; flex-direction: row; gap: 10px; padding: 8px 14px; align-items: center;
+      border: 0; border-bottom: 1px solid var(--line); overflow: visible; }
+    .brand { padding: 0; font-size: 16px; gap: 4px; }
+    .side-label, #stamp, .filters svg { display: none; }
+    .filters { display: flex; margin-right: auto; }
+    .filters button { font-size: 13px; gap: 5px; padding-inline: 8px; min-height: 34px; }
+    .connection { margin: 0; padding: 0; border: 0; }
+    #settings-button { display: inline-flex; padding: 0; width: 38px; }
+    #settings {
+      display: none; position: absolute; right: 12px; top: calc(100% + 4px); padding: 12px;
+      width: min(265px, calc(100vw - 24px)); border: 1px solid var(--line); background: var(--panel);
+      z-index: 3; border-radius: 10px; box-shadow: 0 10px 28px #0002; max-height: 75dvh; overflow: auto;
+    }
+    #settings-button[aria-expanded=true] + #settings { display: block; }
+    main { padding: 12px 14px; }
+    h1 { font-size: 22px; }
+    .session-head { min-height: clamp(40px, calc((100dvh - 190px) / var(--rows, 10)), 54px); }
+  }
+  @media (max-width: 760px) {
+    .workspace:has(#inspector:not([hidden])) .board { display: none; }
+    #inspector { width: 100%; }
+    .brand span, .connection { display: none; }
+    .sidebar { gap: 5px; padding: 8px; }
+    .filters button { padding-inline: 6px; }
+    .toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+    .toolbar > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+    .search { width: 100%; }
+    .search input { font-size: 16px; height: 36px; }
+    .session-head { min-height: clamp(44px, calc((100dvh - 216px) / var(--rows, 10)), 56px); }
+  }
+  @media (max-width: 470px) {
+    .brand, kbd { display: none; }
+    main { padding: 10px; }
+    .filters button, .filters span { font-size: 12px; }
+    .filters button { padding-inline: 4px; gap: 3px; }
+    .filters { flex: 1; }
+    .filters span { margin: 0; }
+    #settings-button { width: 32px; }
+    h1 { font-size: 19px; }
+    #counts { font-size: 12px; }
   }
   .toast {
     position: fixed; bottom: 18px; right: 18px; background: var(--current); border: 1px solid var(--line);
-    color: var(--ink); padding: 10px 14px; border-radius: 8px; font-size: 12px;
+    color: var(--ink); padding: 10px 14px; border-radius: 8px; font-size: 12px; max-width: calc(100vw - 36px);
     font-family: var(--mono); opacity: 0; pointer-events: none; transition: opacity .2s;
   }
   .toast.show { opacity: 1; }
@@ -732,82 +847,112 @@ HTML = r"""<!DOCTYPE html>
 </head>
 <body>
   <div class="wrap">
-    <header>
+    <aside class="sidebar" aria-label="Board controls">
       <div class="brand">
         <img src="/favicon.svg" alt="" width="28" height="28" />
-        Grok Build
+        <span>Grok Build</span>
       </div>
-      <div class="sync" id="sync">
-        <span role="status" id="connection">Connecting…</span>
+      <div class="filters" role="group" aria-label="Filter sessions">
+        <p class="side-label">Sessions</p>
+        <button id="all" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          All sessions <span></span>
+        </button>
+        <button id="recent" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          Last 15 min <span></span>
+        </button>
+        <button id="unread" aria-pressed="false" title="Sessions with unread alerts">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 13h4l2 3h4l2-3h4"/></svg>
+          Alerts <span></span>
+        </button>
+      </div>
+      <button id="settings-button" aria-label="Settings" aria-controls="settings" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
+      </button>
+      <div id="settings">
+        <p class="side-label">Settings</p>
+        <button id="alert-switch" class="setting" role="switch" aria-checked="false" aria-describedby="alert-info" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 21a3 3 0 0 0 4 0"/></svg>
+          Notifications <span aria-hidden="true"></span>
+        </button>
+        <p id="alert-info">One sound when an agent finishes or needs input.</p>
+        <button id="alert-test" aria-label="Send test notification">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12"/></svg>
+          Test notification
+        </button>
+        <p id="alert-message" role="status" hidden></p>
+        <button id="theme" class="setting" role="switch" aria-checked="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
+          Dark mode <span aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="connection" title="Refreshes every 3 seconds">
+        <div class="sync" id="sync"><span role="status" id="connection">Connecting…</span></div>
         <span id="stamp"></span>
       </div>
-      <div class="alerts">
-        <button id="bell" type="button" aria-controls="alert-panel" aria-expanded="false" aria-label="Notifications">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 21a3 3 0 0 0 4 0"/></svg>
-          <span>Notifications</span>
-        </button>
-        <div id="alert-panel" hidden>
-          <button id="alert-switch" type="button" role="switch" aria-checked="false" aria-describedby="alert-info" disabled>
-            Agent notifications <span aria-hidden="true"></span>
-          </button>
-          <p id="alert-info">Play one sound and show a Mac notification when an agent finishes or needs your input.</p>
-          <button id="alert-test" type="button">Send test notification</button>
-          <p id="alert-message" role="status" hidden></p>
-        </div>
-      </div>
-      <button id="theme" type="button">
-        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
-        </svg>
-        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
-        </svg>
-        <span></span>
-      </button>
-    </header>
+    </aside>
     <main>
-      <h1>Agent board</h1>
-      <p id="counts">Loading sessions…</p>
       <div class="toolbar">
+        <div>
+          <h1>Agent board</h1>
+          <p id="counts">Loading sessions…</p>
+        </div>
         <label class="search">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
           <input type="search" id="search" placeholder="Search sessions, chats and prompts" aria-label="Search all local sessions, paths, chat titles and prompts" aria-keyshortcuts="/" autocomplete="off" maxlength="200">
           <kbd>/</kbd>
         </label>
-        <div class="filters" role="group" aria-label="Filter by last activity">
-          <button id="all" aria-pressed="true">All sessions <span></span></button>
-          <button id="recent" aria-pressed="false">Last 15 min <span></span></button>
-        </div>
       </div>
-      <div class="board">
-        <div class="columns" aria-hidden="true">
-          <span>Session</span><span id="unit">Tabs</span><span>Last activity</span><span>Actions</span>
+      <div class="workspace">
+        <div class="board">
+          <div class="columns" aria-hidden="true">
+            <span>Session</span><span id="unit">Tabs</span><span>Last activity</span><span>Actions</span>
+          </div>
+          <div id="root"></div>
+          <div class="empty" id="empty"><span role="status">Loading sessions…</span><button hidden id="reset">Clear filters</button></div>
         </div>
-        <div id="root"></div>
-        <div class="empty" id="empty"><span role="status">Loading sessions…</span><button hidden id="reset">Clear filters</button></div>
+        <section id="inspector" aria-labelledby="detail-name" hidden>
+          <div class="detail-head">
+            <div><h2 id="detail-name"></h2><span class="path"></span></div>
+            <button id="close-details" aria-label="Close details" title="Close details (Esc)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+          </div>
+          <div class="tabs"></div>
+        </section>
       </div>
     </main>
-    <footer>Agent board v2 · Refreshes every 3 seconds · Green dots indicate activity in the last 15 minutes.</footer>
   </div>
   <template id="row">
     <section class="session">
       <div class="session-head">
-        <div class="identity">
-          <svg class="folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM3 10h18"/></svg>
-          <div class="session-name"><h2></h2><span class="path"></span><div class="match-info" hidden></div></div>
-        </div>
+        <h2 class="identity">
+          <button type="button" class="btn-toggle" data-action="toggle" aria-controls="inspector" aria-expanded="false">
+            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+            <span class="session-name">
+              <span class="session-title">
+                <span class="session-label"></span>
+                <span class="alert-count" hidden>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 21a3 3 0 0 0 4 0"/></svg>
+                  <span></span>
+                </span>
+              </span>
+              <span class="match-info" hidden></span>
+            </span>
+          </button>
+        </h2>
         <span class="number"></span>
         <span class="activity"></span>
         <div class="actions">
-          <button class="btn-toggle" data-action="toggle" aria-expanded="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>Details
-          </button>
-          <button class="btn-open" data-action="open">Open in Grok Build
+          <button class="btn-open" data-action="open" title="Open in Grok Build"><span>Open in Grok Build</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+          </button>
+          <button type="button" class="inactivity" data-action="info" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
           </button>
         </div>
       </div>
-      <div class="tabs" hidden></div>
     </section>
   </template>
   <div class="toast" id="toast" role="status"></div>
@@ -815,10 +960,7 @@ HTML = r"""<!DOCTYPE html>
 const $ = selector => document.querySelector(selector);
 const themeButton = $("#theme");
 function updateThemeButton() {
-  const target = document.documentElement.dataset.theme === "light" ? "Dark mode" : "Light mode";
-  themeButton.querySelector("span").textContent = target;
-  themeButton.title = `Switch to ${target.toLowerCase()}`;
-  themeButton.setAttribute("aria-label", themeButton.title);
+  themeButton.setAttribute("aria-checked", document.documentElement.dataset.theme !== "light");
 }
 updateThemeButton();
 themeButton.onclick = () => {
@@ -829,10 +971,13 @@ themeButton.onclick = () => {
 };
 const root = $("#root");
 const search = $("#search");
+const inspector = $("#inspector"), panel = $(".tabs");
 const rows = new Map();
 const showHistory = new URLSearchParams(location.search).get("all") === "1";
 let sessions = [];
-let recentOnly = false;
+let filter = "all";
+let selected = null;
+let detailRequest = 0;
 let loaded = false;
 let query = "";
 let timer, requestId = 0;
@@ -856,21 +1001,21 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.remove("show"), 2200);
 }
 
-const bell = $("#bell"), panel = $("#alert-panel"), toggleAlerts = $("#alert-switch");
+const settingsButton = $("#settings-button"), toggleAlerts = $("#alert-switch");
 let alertRevision = 0;
-function showAlerts(open) {
-  panel.hidden = !open;
-  bell.setAttribute("aria-expanded", open);
-  if (open) toggleAlerts.focus();
-}
-bell.onclick = () => showAlerts(panel.hidden);
+settingsButton.onclick = () => {
+  settingsButton.setAttribute("aria-expanded", settingsButton.getAttribute("aria-expanded") !== "true");
+};
 document.addEventListener("click", e => {
-  if (!e.target.closest(".alerts")) showAlerts(false);
+  if (!e.target.closest("#settings, #settings-button")) settingsButton.setAttribute("aria-expanded", false);
 });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && !panel.hidden) {
-    showAlerts(false);
-    bell.focus();
+  if (e.key !== "Escape") return;
+  if (settingsButton.getAttribute("aria-expanded") === "true") {
+    settingsButton.setAttribute("aria-expanded", false);
+    settingsButton.focus();
+  } else if (selected && e.target !== search) {
+    closeDetails();
   }
 });
 function alertMessage(value, error=false) {
@@ -882,9 +1027,14 @@ function alertMessage(value, error=false) {
 function renderAlerts(enabled) {
   toggleAlerts.setAttribute("aria-checked", enabled);
   toggleAlerts.disabled = false;
-  bell.classList.toggle("active", enabled);
-  bell.title = `Notifications: ${enabled ? "on" : "off"}`;
-  bell.setAttribute("aria-label", bell.title);
+}
+async function postNotification(payload) {
+  const response = await fetch("/api/notifications", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload), signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error();
+  return response.json();
 }
 async function setAlerts(action) {
   const test = $("#alert-test");
@@ -892,12 +1042,7 @@ async function setAlerts(action) {
   toggleAlerts.disabled = test.disabled = true;
   alertMessage("");
   try {
-    const response = await fetch("/api/notifications", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({action}), signal: AbortSignal.timeout(8000)
-    });
-    if (!response.ok) throw new Error();
-    renderAlerts((await response.json()).notifications);
+    renderAlerts((await postNotification({action})).notifications);
     if (action === "test") alertMessage("No sound? Allow notifications and sounds for Script Editor in macOS System Settings.");
   } catch {
     alertMessage(action === "test" ? "Could not send a test notification." : "Could not save the setting. Try again.", true);
@@ -931,16 +1076,32 @@ function prompts(agent) {
     ${older.map(p => `<p class="prompt">${highlight(p)}</p>`).join("")}</details>`;
 }
 
+function alertTag(agent) {
+  const alert = agent.alert;
+  if (!alert) return "";
+  const reason = alert.kind === "input" ? "Input requested" : "Finished";
+  const time = new Date(alert.at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  return `<span class="alert-tag ${esc(alert.kind)}" title="${esc(timestamp(alert.at))}">
+    ${reason} · ${esc(time)}
+    <button data-action="dismiss" data-alert="${esc(alert.id)}" title="Mark as read"
+      aria-label="Mark notification for ${esc(agent.name)} as read">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+    </button>
+  </span>`;
+}
 function renderAgents(agents) {
   if (!agents || !agents.length) return '<div class="empty">No agent tabs in this session.</div>';
   return agents.map(a => `
-    <article data-chat="${esc(a.id)}" class="tab${a.focused?' focused':''}">
+    <article data-chat="${esc(a.id)}" class="tab${a.focused?' focused':''}${a.alert?' notified '+esc(a.alert.kind):''}">
       <div class="status${a.live?' live':''}" title="${a.live?'active recently':'idle'}"></div>
       <div>
-        <h3 class="tab-title">${highlight(a.name)}<span class="mode">${esc(a.mode)}${a.focused?' · focused':''}</span></h3>
+        <div class="tab-heading">
+          <h3 class="tab-title">${highlight(a.name)}<span class="mode">${esc(a.mode)}${a.focused?' · focused':''}</span></h3>
+          <span class="when" title="${esc(timestamp(a.updated_at))}">${ago(a.updated_at)}</span>
+          ${alertTag(a)}
+        </div>
         ${prompts(a)}
       </div>
-      <div class="when" title="${esc(timestamp(a.updated_at))}">${ago(a.updated_at)}</div>
     </article>`).join("");
 }
 
@@ -951,28 +1112,30 @@ function text(node, value) {
   if (node.textContent !== String(value)) node.textContent = value;
 }
 function filterRows() {
-  $("#all").setAttribute("aria-pressed", !recentOnly);
-  $("#recent").setAttribute("aria-pressed", recentOnly);
+  for (const button of document.querySelectorAll(".filters button")) {
+    button.setAttribute("aria-pressed", button.id === filter);
+  }
   if (!loaded) return;
   let shown = 0, tabs = 0, matches = 0;
   for (const s of sessions) {
     const row = rows.get(s.workspace_id);
-    const hidden = recentOnly && !s.live_count;
-    const revealed = row.hidden && !hidden;
+    const hidden = (filter === "recent" && !s.live_count) || (filter === "unread" && !s.alert_count);
     row.hidden = hidden;
     if (hidden) continue;
-    if (revealed) refreshDetail(row);
     shown++;
     tabs += s.agent_count;
     matches += s.match_count || 0;
   }
-  const total = recentOnly ? `${shown} of ${sessions.length}` : shown;
+  if (selected && (!selected.isConnected || selected.hidden)) closeDetails(false);
+  root.style.setProperty("--rows", Math.max(shown, 1));
+  const total = filter !== "all" ? `${shown} of ${sessions.length}` : shown;
   text($("#counts"), query
     ? `Global search · ${total} session${sessions.length === 1 ? "" : "s"} · ${tabs} chat${tabs === 1 ? "" : "s"} · ${matches} matching prompt${matches === 1 ? "" : "s"}`
-    : `${total} ${showHistory ? "saved" : "open"} session${sessions.length === 1 ? "" : "s"} · ${tabs} agent tab${tabs === 1 ? "" : "s"}`);
+    : `${total} ${showHistory ? "saved " : sessions.some(s => s.saved) ? "" : "open "}session${sessions.length === 1 ? "" : "s"} · ${tabs} agent tab${tabs === 1 ? "" : "s"}`);
   $("#empty").hidden = shown !== 0;
-  $("#reset").hidden = !query && !recentOnly;
-  if (!shown) text($("#empty span"), sessions.length ? "No sessions updated in the last 15 minutes." :
+  $("#reset").hidden = !query && filter === "all";
+  if (!shown) text($("#empty span"), filter === "unread" ? "No unread alerts in this view." :
+    sessions.length ? "No sessions updated in the last 15 minutes." :
     query ? "No matching sessions, chat titles or prompts." : "No sessions with agent tabs found.");
 }
 
@@ -997,18 +1160,26 @@ function renderIndex(data) {
       row = $("#row").content.firstElementChild.cloneNode(true);
       row.dataset.id = id;
       row.dataset.path = s.path;
-      row.querySelector("h2").textContent = s.session;
-      row.querySelector(".tabs").id = `tabs-${id}`;
-      const toggle = row.querySelector(".btn-toggle");
-      toggle.setAttribute("aria-controls", `tabs-${id}`);
-      toggle.setAttribute("aria-label", `Details for ${s.session}`);
+      row.querySelector(".session-label").textContent = s.session;
+      row.querySelector(".btn-toggle").title = s.path;
       row.querySelector(".btn-open").setAttribute("aria-label", `Open in Grok Build: ${s.session}`);
-      row.querySelector(".path").title = s.path;
       rows.set(id, row);
     }
     if (root.children[index] !== row) root.insertBefore(row, root.children[index] || null);
     row.classList.toggle("current", s.current);
     row.classList.toggle("saved", !!s.saved);
+    const inactivity = row.querySelector(".inactivity");
+    inactivity.disabled = !(s.updated_at > 0 && data.generated_at - s.updated_at >= 7 * 86400);
+    if (!inactivity.disabled) {
+      inactivity.title = `No activity in the last 7 days. Last active: ${timestamp(s.updated_at)}`;
+      inactivity.setAttribute("aria-label", `${s.session}: ${inactivity.title}`);
+    }
+    const badge = row.querySelector(".alert-count");
+    badge.hidden = !s.alert_count;
+    if (s.alert_count) {
+      text(badge.querySelector("span"), `${s.alert_count} alert${s.alert_count === 1 ? "" : "s"}`);
+      badge.title = `Latest notification: ${timestamp(s.last_alert)} · Select the session to review`;
+    }
     const info = row.querySelector(".match-info");
     info.hidden = !query;
     if (query) text(info, s.match_count
@@ -1022,18 +1193,12 @@ function renderIndex(data) {
     text(activity, ago(s.updated_at));
     activity.title = timestamp(s.updated_at);
     activity.classList.toggle("recent", s.live_count > 0);
-    updatePath(row);
   });
   text($("#all span"), sessions.length);
   text($("#recent span"), sessions.filter(s => s.live_count).length);
+  text($("#unread span"), sessions.filter(s => s.alert_count).length);
   filterRows();
-  for (const row of rows.values()) refreshDetail(row);
-}
-
-function updatePath(row) {
-  const path = row.dataset.path;
-  const parent = path.slice(0, path.lastIndexOf("/") + 1);
-  text(row.querySelector(".path"), row.classList.contains("expanded") ? path : parent);
+  refreshDetail();
 }
 
 async function getJSON(url, timeout=8000) {
@@ -1042,49 +1207,89 @@ async function getJSON(url, timeout=8000) {
   return response.json();
 }
 
-async function refreshDetail(row) {
-  const panel = row.querySelector(".tabs");
-  if (row.hidden || panel.hidden || panel.hasAttribute("aria-busy")) return;
-  const requested = query;
+function clearDetail() {
+  detailRequest++;
+  panel.removeAttribute("aria-busy");
+  panel.replaceChildren();
+  panel.lastHTML = null;
+  inspector.scrollTop = 0;
+}
+function closeDetails(restoreFocus=true) {
+  if (!selected) return;
+  const button = selected.querySelector(".btn-toggle");
+  selected.classList.remove("expanded");
+  button.setAttribute("aria-expanded", false);
+  selected = null;
+  inspector.hidden = true;
+  clearDetail();
+  if (restoreFocus) button.focus({preventScroll: true});
+}
+$("#close-details").onclick = () => closeDetails();
+
+async function refreshDetail() {
+  if (!selected || !loaded || panel.hasAttribute("aria-busy")) return;
+  const id = ++detailRequest;
   panel.setAttribute("aria-busy", "true");
   if (!panel.childElementCount) panel.innerHTML = '<div class="loading">Loading agent tabs…</div>';
   try {
-    const data = await getJSON("/api/session?" + new URLSearchParams({id: row.dataset.id, q: requested}));
-    if (requested !== query || !row.isConnected) return;
+    const data = await getJSON("/api/session?" + new URLSearchParams({id: selected.dataset.id, q: query}));
+    if (id !== detailRequest) return;
     const html = renderAgents(data.agents);
-    if (!panel.hidden && html !== panel.lastHTML) {
+    if (html !== panel.lastHTML) {
       const open = new Set([...panel.querySelectorAll("details[open]")].map(d => d.closest("article").dataset.chat));
       panel.innerHTML = html;
       for (const d of panel.querySelectorAll("details")) d.open = open.has(d.closest("article").dataset.chat);
       panel.lastHTML = html;
     }
   } catch {
-    if (!panel.hidden && requested === query) {
+    if (id === detailRequest) {
       panel.lastHTML = null;
       panel.innerHTML = '<div class="empty error">Could not refresh agent tabs. Retrying…</div>';
     }
   } finally {
-    panel.removeAttribute("aria-busy");
+    if (id === detailRequest) panel.removeAttribute("aria-busy");
   }
 }
 
+panel.addEventListener("click", async event => {
+  const button = event.target.closest('[data-action="dismiss"]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await postNotification({action: "dismiss", id: button.dataset.alert});
+    clearTimeout(timer);
+    tick();
+  } catch {
+    button.disabled = false;
+    toast("Could not mark the notification as read. Try again.");
+  }
+});
 root.addEventListener("click", async event => {
   const button = event.target.closest("button");
   if (!button) return;
   const row = button.closest(".session");
+  if (button.dataset.action === "info") {
+    toast(button.title);
+    return;
+  }
   if (button.dataset.action === "toggle") {
-    const expanded = row.classList.toggle("expanded");
-    button.setAttribute("aria-expanded", expanded);
-    row.querySelector(".tabs").hidden = !expanded;
-    updatePath(row);
-    if (expanded) refreshDetail(row);
+    if (row === selected) return closeDetails();
+    closeDetails(false);
+    selected = row;
+    row.classList.add("expanded");
+    button.setAttribute("aria-expanded", true);
+    text($("#detail-name"), row.querySelector(".session-label").textContent);
+    text($("#inspector .path"), row.dataset.path);
+    inspector.hidden = false;
+    if (matchMedia("(max-width: 760px)").matches) $("#close-details").focus();
+    refreshDetail();
     return;
   }
   if (button.dataset.action !== "open") return;
   button.disabled = true;
   try {
     const result = await getJSON("/api/open?path=" + encodeURIComponent(row.dataset.path));
-    toast(result.ok ? `Opening ${row.querySelector("h2").textContent}…` : result.error);
+    toast(result.ok ? `Opening ${row.querySelector(".session-label").textContent}…` : result.error);
   } catch {
     toast("Could not open Grok Build. Check the local board server.");
   } finally {
@@ -1097,24 +1302,27 @@ function changeQuery() {
   query = next;
   requestId++;
   clearTimeout(timer);
-  // Never show stale prompts under a new search. Keep expanded sessions mounted.
+  // Never show stale prompts under a new search.
   loaded = false;
   root.hidden = true;
-  for (const row of rows.values()) {
-    const panel = row.querySelector(".tabs");
-    panel.replaceChildren();
-    panel.lastHTML = null;
-  }
+  if (matchMedia("(max-width: 760px)").matches) closeDetails(false);
+  else clearDetail();
   text($("#counts"), query ? "Searching all local sessions…" : "Loading sessions…");
   $("#empty").hidden = true;
   timer = setTimeout(tick, query ? 250 : 0);
 }
 search.addEventListener("input", changeQuery);
-$("#all").onclick = () => { recentOnly = false; filterRows(); };
-$("#recent").onclick = () => { recentOnly = true; filterRows(); };
+for (const button of document.querySelectorAll(".filters button")) {
+  button.onclick = () => {
+    filter = button.id;
+    if (matchMedia("(max-width: 760px)").matches) closeDetails(false);
+    filterRows();
+    $(".board").scrollTop = 0;
+  };
+}
 $("#reset").onclick = () => {
   search.value = "";
-  recentOnly = false;
+  filter = "all";
   changeQuery();
   filterRows();
   search.focus();
@@ -1140,7 +1348,7 @@ async function tick() {
     }
     $("#sync").className = "sync ok";
     text($("#connection"), "Live");
-    text($("#stamp"), "· Updated " + new Date(data.generated_at * 1000).toLocaleTimeString());
+    text($("#stamp"), "Updated " + new Date(data.generated_at * 1000).toLocaleTimeString());
   } catch {
     if (id !== requestId) return;
     $("#sync").className = "sync error";
@@ -1193,8 +1401,11 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 128:
                 raise ValueError
-            action = json.loads(self.rfile.read(length)).get("action")
-            if action == "test":
+            payload = json.loads(self.rfile.read(length))
+            action = payload.get("action")
+            if action == "dismiss" and isinstance(payload.get("id"), str):
+                alerts.dismiss(payload["id"])
+            elif action == "test":
                 if not notify("Grok Build", "Agent notifications are working."):
                     self.send_error(503)
                     return
@@ -1285,7 +1496,7 @@ def main() -> None:
     threading.Thread(target=alerts.run, daemon=True, name="agent-alerts").start()
     print(f"Grok Build board → http://{args.host}:{args.port}")
     print(f"Current session path → {CURRENT_PATH}")
-    print("Use Details to view agent tabs or Open in Grok Build to switch sessions.")
+    print("Select a session to view agent tabs or Open in Grok Build to switch sessions.")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

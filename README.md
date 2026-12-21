@@ -1,17 +1,21 @@
-# Grok Build live board v2
+# Grok Build live board v2.1
 
 **Grok Build → sessions → (on click) agent tabs**
 
 - Lists **currently open** Grok Build windows (from Cursor `windowsState`).
-- **Details** (down arrow): expand/collapse agent-tab prompts only.
+- Click a session name or its chevron to show the workspace path and agent tabs beside the list. Click again or press **Esc** to close. On phones, use **×** to return to the list.
+- Filter by **All sessions**, **Last 15 min**, or **Alerts** (sessions with unread notifications). On small screens, settings are under the sliders button.
 - **Open in Grok Build**: jump to that folder in the Agent Window.
+- **ⓘ** marks sessions whose last recorded agent activity was at least seven days ago. Hover or click for the timestamp. Sessions without a known activity time stay unmarked.
 - Custom favicon on the browser tab.
 
 ## Agent notifications
 
-Open **Notifications** (the bell), turn on **Agent notifications**, and use **Send test notification** to check the sound. If needed, allow notifications and sounds for Script Editor in macOS System Settings and check Focus. The switch is off by default. Its setting is stored in `~/.config/grok-build-board/notifications-enabled`.
+Turn on **Notifications** under **Settings** and use **Test notification** to check the sound. If needed, allow notifications and sounds for Script Editor in macOS System Settings and check Focus. The switch is off by default. Its setting is stored in `~/.config/grok-build-board/notifications-enabled`.
 
 The local server checks non-archived, top-level agents every two seconds, even with the browser closed or a search active. A Mac notification with one Glass sound names the session and chat when a running agent becomes idle or an agent starts waiting for approval or a plan review. Existing requests are silent on startup. Clearing a request alone does not trigger a second alert.
+
+Sessions with unread alerts move to the top and show a bell and count. Select the session to see which agent triggered each alert, why, and when. Use **×** to mark it as read across browser tabs. The latest alert per agent stays visible across page refreshes, even for a closed chat, until dismissed or the local server restarts. Test notifications don't mark an agent.
 
 Detection relies on Cursor's local agent metadata, not the green activity dots. A very short run may fall between checks, and a cancelled run can look like a finished run. Keep one board server running; multiple browser tabs are fine.
 
@@ -19,7 +23,7 @@ Detection relies on Cursor's local agent metadata, not the green activity dots. 
 
 Press `/` and type a topic to search open and saved local workspaces by name, path, chat title and user prompt history. `privatelink`, `Private Link` and `private-link` find the same results. Clear the field to return to the live board.
 
-Expand **Details** to see the latest matching excerpt per chat, then **earlier matching prompts** for older hits. Activity times refer to the chat, not the matching prompt. **Last 15 min** narrows the results to recently updated sessions.
+Select a session to see the latest matching excerpt per chat, then **earlier matching prompts** for older hits. Activity times refer to the chat, not the matching prompt. **Last 15 min** narrows the results to recently updated sessions.
 
 Search uses local chat metadata and available transcripts. It does not search assistant replies, tool output or project files. Parsed user prompts are cached in memory.
 
