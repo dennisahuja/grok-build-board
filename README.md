@@ -2,6 +2,8 @@
 
 **Grok Build → sessions → (on click) agent tabs**
 
+![Grok Build board: sessions with unread alerts and the agent detail panel (demo data)](docs/board.png)
+
 - Lists **currently open** Grok Build windows (from Cursor `windowsState`).
 - Click a session name or its chevron to show the workspace path and agent tabs beside the list. Click again or press **Esc** to close. On phones, use **×** to return to the list.
 - Filter by **All sessions**, **Last 15 min**, or **Alerts** (sessions with unread notifications). On small screens, settings are under the sliders button.
