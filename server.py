@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Grok Build board: sessions → (on click) agent tabs + open in Grok Build.
+"""Local agent board: Grok Build, Claude Code, and VS Code Chat.
 
   python3 server.py                 # http://127.0.0.1:8787
 
@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -28,6 +29,9 @@ CURSOR_USER = HOME / "Library/Application Support/Cursor/User"
 WS_ROOT = CURSOR_USER / "workspaceStorage"
 GLOBAL_DB = CURSOR_USER / "globalStorage" / "state.vscdb"
 PROJECTS = HOME / ".cursor" / "projects"
+CLAUDE = HOME / ".claude"
+CODE_STORAGE = HOME / "Library/Application Support/Code/User/workspaceStorage"
+COPILOT_STATE = HOME / ".copilot/session-state"
 CURSOR_BIN = Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor")
 GROK_BIN = Path("/Applications/Cursor.app/Contents/Resources/app/bin/grok-build")
 
@@ -433,9 +437,279 @@ def alert_summary(notices):
     return {"alert_count": len(notices), "last_alert": max((a["at"] for a in notices), default=0)}
 
 
-def session_index(include_all: bool = False, query: str = "") -> dict:
+def read_object(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def chat_events(path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
+def claude_chat(path):
+    cwd, title, prompts = "", "", []
+    for event in chat_events(path):
+        if not cwd and isinstance(event.get("cwd"), str):
+            cwd = event["cwd"]
+        if event.get("type") == "custom-title":
+            title = event.get("customTitle") or ""
+        if (event.get("type") != "user" or event.get("isMeta") or event.get("isSidechain")
+                or event.get("isCompactSummary") or "toolUseResult" in event):
+            continue
+        msg = event.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
+                continue
+            content = "\n".join(c["text"] for c in content if isinstance(c, dict)
+                                and c.get("type") == "text" and isinstance(c.get("text"), str))
+        if isinstance(content, str):
+            content = re.sub(r"<ide_(opened_file|selection)>.*?</ide_\1>", "", content, flags=re.S).strip()
+        if isinstance(content, str) and not content.startswith("<"):
+            prompts.append(content)
+    return cwd, title, prompts
+
+
+def vscode_chat(path):
+    """VS Code stores a snapshot followed by incremental edits. Ignore responses."""
+    title, requests = "", []
+    for event in chat_events(path):
+        kind, key, value = event.get("kind"), event.get("k"), event.get("v")
+        if kind == 0 and isinstance(value, dict):
+            title = value.get("customTitle") or ""
+            requests = value.get("requests") if isinstance(value.get("requests"), list) else []
+        elif key == ["customTitle"] and kind == 1:
+            title = value
+        elif key == ["requests"] and kind == 1 and isinstance(value, list):
+            requests = list(value)
+        elif key == ["requests"] and kind == 2:
+            start = event.get("i", len(requests))
+            if isinstance(start, int) and isinstance(value, list):
+                requests[start:] = value
+    prompts = []
+    for request in requests:
+        if not isinstance(request, dict) or request.get("hiddenFromTranscript"):
+            continue
+        message = request.get("message")
+        text = message.get("text") if isinstance(message, dict) else message
+        if isinstance(text, str):
+            prompts.append(text)
+    return "", title, prompts
+
+
+def copilot_chat(path):
+    """Read only original SDK turns, never hooks, transformed inputs or tool output."""
+    cwd, prompts, seen = "", [], set()
+    for event in chat_events(path):
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        if event.get("type") == "session.start":
+            context = data.get("context")
+            if isinstance(context, dict) and isinstance(context.get("cwd"), str):
+                cwd = context["cwd"]
+        # VS Code also sets parentAgentTaskId on ordinary top-level user prompts.
+        elif event.get("type") == "user.message":
+            content = data.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            message_id = data.get("messageId") or event.get("id")
+            if isinstance(message_id, str):
+                if message_id in seen:
+                    continue
+                seen.add(message_id)
+            prompts.append(content)
+    return cwd, "", prompts
+
+
+@lru_cache(maxsize=512)
+def local_chat(source, path, mtime_ns, size):
+    reader = {"claude": claude_chat, "vscode": vscode_chat, "copilot": copilot_chat}[source]
+    cwd, title, prompts = reader(path)
+    history = tuple((p, search_key(p)) for p in (" ".join(t.split()) for t in prompts) if p)
+    return cwd, title if isinstance(title, str) else "", history
+
+
+def live_claude_sessions():
+    live = {}
+    for path in (CLAUDE / "sessions").glob("*.json"):
+        meta = read_object(path)
+        cid, pid = meta.get("sessionId"), meta.get("pid")
+        if not isinstance(cid, str) or not isinstance(pid, int) or pid <= 0:
+            continue
+        try:
+            os.kill(pid, 0)  # Existence check only; stale PID files can survive an exit.
+        except (OSError, OverflowError):
+            continue
+        live[cid] = meta
+    return live
+
+
+def code_folder(directory):
+    uri = read_object(directory / "workspace.json").get("folder")
+    if isinstance(uri, str) and uri.startswith("file:///"):
+        return unquote(urlparse(uri).path)
+    return ""
+
+
+def copilot_catalog():
+    """VS Code's chat URI and the underlying Copilot SDK session ID are different."""
+    con = open_ro(CODE_STORAGE.parent / "globalStorage/agent-host.db")
+    if not con:
+        return {}
+    catalog = {}
+    try:
+        for provider, metadata in con.execute(
+            "SELECT provider_data, metadata FROM chats_v2 "
+            "WHERE owner_session_uri LIKE 'copilotcli:%' "
+            "AND coalesce(archived, 0)=0 AND coalesce(tombstoned, 0)=0"
+        ):
+            try:
+                cid = json.loads(provider).get("sdkSessionId")
+                if not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", cid):
+                    continue
+                catalog.setdefault(cid, "")
+                title = json.loads(metadata).get("data", {}).get("summary")
+                if isinstance(title, str) and title.strip():
+                    catalog[cid] = title.strip()
+            except (ValueError, TypeError, AttributeError):
+                continue
+    except sqlite3.Error:
+        return {}  # Older versions use only workspaceStorage/chatSessions.
+    finally:
+        con.close()
+    return catalog
+
+
+def copilot_chats(history, workspace_id):
+    for cid, title in copilot_catalog().items():
+        wid = "vscode:copilot:" + cid
+        if workspace_id and workspace_id != wid:
+            continue
+        path = COPILOT_STATE / cid / "events.jsonl"
+        try:
+            stat = path.stat()
+            saved = time.time() - stat.st_mtime >= 15 * 60
+            if saved and not history:
+                continue
+            folder, _, prompts = local_chat("copilot", path, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            continue
+        if not prompts:
+            continue
+        # A no-folder chat's SDK cwd is an internal scratch directory, not a project.
+        if not folder.startswith("/") or Path(folder).is_relative_to(COPILOT_STATE.parent / "chats"):
+            folder = ""
+        yield wid, folder, cid, title or "Copilot Chat", prompts, stat.st_mtime, saved, "Copilot"
+
+
+def other_chats(source, history, workspace_id, details):
+    """Yield chat metadata; parse user messages only for details, history or search."""
+    if source in ("all", "claude"):
+        live = live_claude_sessions()
+        files = {f.stem: f for f in (CLAUDE / "projects").glob("*/*.jsonl")}
+        for cid in (files.keys() | live.keys() if history else live.keys()):
+            wid = "claude:" + cid
+            if workspace_id and workspace_id != wid:
+                continue
+            meta = live.get(cid, {})
+            folder, title, prompts = meta.get("cwd"), "", ()
+            updated = meta.get("updatedAt") or meta.get("startedAt")
+            updated = _ms_to_s(updated) if isinstance(updated, (int, float)) else 0
+            path = files.get(cid)
+            if path:
+                try:
+                    stat = path.stat()
+                    updated = max(updated, stat.st_mtime)
+                    if details or history or not folder:
+                        cwd, title, prompts = local_chat("claude", path, stat.st_mtime_ns, stat.st_size)
+                        folder = folder or cwd
+                except OSError:
+                    pass
+            if isinstance(folder, str) and folder.startswith("/") and (meta or prompts):
+                status = meta.get("status") or ("active" if meta else "saved")
+                yield wid, folder, cid, title, prompts, updated, not meta, str(status)
+    if source in ("all", "vscode"):
+        sdk_ids = set()
+        sdk_detail = workspace_id and workspace_id.startswith("vscode:copilot:")
+        for chat in copilot_chats(history, workspace_id if sdk_detail else None):
+            sdk_ids.add(chat[2])
+            if not workspace_id or sdk_detail:
+                yield chat
+        if sdk_detail:
+            return
+        for directory in CODE_STORAGE.glob("*"):
+            wid = "vscode:" + directory.name
+            if workspace_id and workspace_id != wid:
+                continue
+            folder = code_folder(directory)
+            if not folder:
+                continue
+            for path in (directory / "chatSessions").glob("*.jsonl"):
+                if path.stem in sdk_ids:
+                    continue
+                try:
+                    stat = path.stat()
+                    saved = time.time() - stat.st_mtime >= 15 * 60
+                    if saved and not history:
+                        continue
+                    _, title, prompts = local_chat("vscode", path, stat.st_mtime_ns, stat.st_size)
+                except OSError:
+                    continue
+                if prompts:
+                    yield wid, folder, path.stem, title, prompts, stat.st_mtime, saved, "Chat"
+
+
+def other_sessions(source, history=False, query="", workspace_id=None):
+    normalize = search_key if search_key(query) else str.casefold
+    key = normalize(query)
+    grouped = {}
+    for wid, folder, cid, title, prompts, updated, saved, mode in other_chats(
+            source, history or bool(query), workspace_id, bool(workspace_id)):
+        app = "Claude Code" if wid.startswith("claude:") else "VS Code"
+        matches = [p for p, indexed in reversed(prompts)
+                   if query and key in (indexed if normalize is search_key else p.casefold())]
+        copilot = wid.startswith("vscode:copilot:")
+        label = "VS Code · Copilot" if copilot else app
+        if query and not matches and not any(key in normalize(s) for s in (folder, label, title)):
+            continue
+        row = grouped.setdefault(wid, {
+            "workspace_id": wid, "session": title if copilot else session_name_from_uri(folder),
+            "path": folder, "label": label,
+            "app": app, "current": False, "saved": True, "updated_at": 0,
+            "agent_count": 0, "live_count": 0, "match_count": 0, "alert_count": 0, "last_alert": 0,
+        })
+        recent = time.time() - updated < 15 * 60
+        row["saved"] &= saved
+        row["agent_count"] += 1
+        row["live_count"] += int(recent)
+        row["match_count"] += len(matches)
+        row["updated_at"] = max(row["updated_at"], updated)
+        if workspace_id:
+            row.setdefault("agents", []).append({
+                "id": cid, "name": title or (word_clip(prompts[0][0], 8) if prompts else app),
+                "mode": mode, "updated_at": updated, "live": recent,
+                "prompt": word_clip(prompts[-1][0]) if prompts else "(no prompt yet)",
+                "matches": [excerpt(p, key, normalize) for p in matches],
+            })
+        if app == "Claude Code" and re.fullmatch(r"[0-9a-fA-F-]{36}", cid):
+            row["resume"] = f"cd -- {shlex.quote(folder)} && claude --resume {cid}"
+    return list(grouped.values())
+
+
+def session_index(include_all: bool = False, query: str = "", source: str = "all") -> dict:
     """List sessions without agent bodies (except counts / live hint)."""
-    raw = iter_open_workspaces(history=bool(query))
+    raw = iter_open_workspaces(history=bool(query)) if source in ("all", "grok") else []
     gcon = open_ro(GLOBAL_DB)
     open_paths = open_window_paths()
     sessions = []
@@ -491,11 +765,14 @@ def session_index(include_all: bool = False, query: str = "") -> dict:
         if gcon:
             gcon.close()
 
+    for session in sessions:
+        session["app"] = "Grok Build"
+    sessions.extend(other_sessions(source, include_all or source in ("claude", "vscode"), query))
     sessions.sort(
         key=lambda s: (-s["last_alert"], not s["current"], -(s["updated_at"] or 0), s["session"])
     )
     return {
-        "product": "Grok Build",
+        "product": "Local agent board",
         "notifications": alerts.enabled,
         "notification_error": alerts.error,
         "generated_at": time.time(),
@@ -506,7 +783,14 @@ def session_index(include_all: bool = False, query: str = "") -> dict:
     }
 
 
-def session_detail(workspace_id: str, query: str = "") -> dict | None:
+def session_detail(workspace_id: str, query: str = "", history=False) -> dict | None:
+    if workspace_id.startswith(("claude:", "vscode:")):
+        app = workspace_id.split(":", 1)[0]
+        rows = other_sessions(app, history, query, workspace_id)
+        if not rows:
+            return None
+        rows[0]["agents"].sort(key=lambda a: -a["updated_at"])
+        return rows[0]
     raw = iter_open_workspaces(history=bool(query), workspace_id=workspace_id)
     if not raw:
         return None
@@ -526,6 +810,58 @@ def session_detail(workspace_id: str, query: str = "") -> dict | None:
         "agents": agents,
         "generated_at": time.time(),
     }
+
+
+def resource_totals(output: str) -> dict:
+    """Assign each process to one app, even when Claude runs inside VS Code."""
+    apps = {app: {"cpu_percent": 0.0, "ram_bytes": 0, "process_count": 0}
+            for app in ("Grok Build", "Claude Code", "VS Code")}
+    for line in output.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            continue
+        percent, kib, command = fields
+        name = os.path.basename(command).split(":", 1)[0]
+        if name in ("claude", "claude-code"):
+            app = "Claude Code"
+        elif (command.endswith(("/Visual Studio Code.app/Contents/MacOS/Code",
+                                "/Visual Studio Code - Insiders.app/Contents/MacOS/Code - Insiders"))
+              or re.fullmatch(r"Code(?: - Insiders)? Helper(?: \([^)]+\))?", name)):
+            app = "VS Code"
+        elif (command.endswith(("/Cursor.app/Contents/MacOS/Cursor",
+                                "/Grok Build.app/Contents/MacOS/Grok Build"))
+              or name == "grok-agents"
+              or re.fullmatch(r"(?:Cursor|Grok Build) Helper(?: \([^)]+\))?", name)):
+            app = "Grok Build"
+        else:
+            continue
+        apps[app]["cpu_percent"] += float(percent)
+        apps[app]["ram_bytes"] += int(kib) * 1024
+        apps[app]["process_count"] += 1
+    for values in apps.values():
+        values["cpu_percent"] = round(values["cpu_percent"], 1)
+    return {"apps": apps, "cpu_percent": round(sum(v["cpu_percent"] for v in apps.values()), 1),
+            "ram_bytes": sum(v["ram_bytes"] for v in apps.values()),
+            "process_count": sum(v["process_count"] for v in apps.values())}
+
+
+# Share a recent reading between tabs. Nothing runs unless the UI requests it.
+_usage_lock = threading.Lock()
+_usage_cache = None
+
+
+def resource_usage() -> dict:
+    global _usage_cache
+    with _usage_lock:
+        if _usage_cache and time.monotonic() - _usage_cache[0] < 2:
+            return _usage_cache[1]
+        output = subprocess.check_output(
+            ["/bin/ps", "-U", str(os.getuid()), "-ww", "-o", "pcpu=,rss=,comm="],
+            env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace", timeout=2,
+        )
+        totals = resource_totals(output)
+        _usage_cache = (time.monotonic(), totals)
+        return totals
 
 
 def open_in_grok_build(folder: str) -> dict:
@@ -561,7 +897,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Grok Build — Agent board v2.1</title>
+<title>Local agent board</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="/favicon.svg" />
 <script>
@@ -644,13 +980,48 @@ HTML = r"""<!DOCTYPE html>
     gap: 9px; min-height: 39px; text-align: left;
   }
   .setting svg { color: var(--muted); }
-  .setting span { background: var(--stale); width: 32px; height: 18px; padding: 3px; margin-left: auto; border-radius: 12px; }
+  .setting span { background: var(--stale); flex: 0 0 32px; height: 18px; padding: 3px; margin-left: auto; border-radius: 12px; }
   .setting span::after { content: ""; display: block; background: white; width: 12px; height: 12px; border-radius: 50%; }
   .setting[aria-checked=true] span { background: var(--accent); }
   .setting[aria-checked=true] span::after { background: var(--panel); transform: translateX(14px); }
   #alert-info, #alert-message { font-size: 13px; line-height: 1.45; margin: 0 10px 8px; color: var(--muted); }
   #alert-message.error { color: var(--error); }
   #alert-test { font-size: 13px; margin: 0 0 6px 8px; min-height: 32px; padding-inline: 9px; }
+  #usage { margin: 0 2px 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #usage table { border-collapse: collapse; width: 100%; font-size: inherit; }
+  #usage th, #usage td { text-align: right; padding: 4px 0; font-weight: 450; white-space: nowrap; }
+  #usage th:first-child { text-align: left; }
+  #usage tbody, #usage tfoot { color: var(--ink); }
+  #usage tfoot { border-top: 1px solid var(--line); color: var(--accent); }
+  #usage-caption { margin: 0 0 8px; font-size: 12px; line-height: 1.4; }
+  #usage small { display: block; margin-top: 4px; font-size: 12px; }
+  .app-picker { display: flex; gap: 8px; align-items: center; width: min(530px, 58%); }
+  .app-picker .search { flex: 1; min-width: 0; }
+  #source { background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; font: 500 13px var(--sans); height: 42px; padding: 0 8px; cursor: pointer; }
+  #source:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .session-app { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-weight: 400; }
+  .session[data-source="claude"] .session-app { color: var(--error); }
+  .session[data-source="vscode"] .session-app { color: var(--live); }
+  .btn-open .copy { display: none; }
+  .session[data-source="claude"] .btn-open .copy { display: inline; }
+  .session[data-source="claude"] .btn-open .external { display: none; }
+  @media (min-width: 921px) and (max-width: 1280px) {
+    .sidebar .setting { gap: 6px; padding-inline: 6px; }
+  }
+  @media (min-width: 921px) and (max-height: 740px) {
+    .sidebar { padding-block: 12px; gap: 12px; }
+    #settings, .connection { padding-top: 10px; }
+    .sidebar .setting, .filters button { min-height: 34px; }
+  }
+  @media (min-width: 921px) and (max-height: 670px) {
+    .sidebar { padding-block: 8px; gap: 8px; }
+    .sidebar .side-label { margin-bottom: 3px; }
+    #usage th, #usage td { padding-block: 2px; }
+    .sidebar .setting, .filters button { min-height: 32px; }
+    .connection { display: flex; align-items: center; gap: 8px; padding: 8px 4px 0; }
+    #stamp { margin: 0; font-size: 11px; }
+  }
   .connection { margin-top: auto; padding: 14px 10px 0; border-top: 1px solid var(--line); }
   .sync::before, .activity::before, .status {
     content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--stale);
@@ -821,7 +1192,9 @@ HTML = r"""<!DOCTYPE html>
     .sidebar { gap: 5px; padding: 8px; }
     .filters button { padding-inline: 6px; }
     .toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
-    .toolbar > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+    .toolbar > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+    .app-picker { width: 100%; }
+    #source { height: 38px; max-width: 40%; }
     .search { width: 100%; }
     .search input { font-size: 16px; height: 36px; }
     .session-head { min-height: clamp(44px, calc((100dvh - 216px) / var(--rows, 10)), 56px); }
@@ -850,7 +1223,7 @@ HTML = r"""<!DOCTYPE html>
     <aside class="sidebar" aria-label="Board controls">
       <div class="brand">
         <img src="/favicon.svg" alt="" width="28" height="28" />
-        <span>Grok Build</span>
+        <span>Local agents</span>
       </div>
       <div class="filters" role="group" aria-label="Filter sessions">
         <p class="side-label">Sessions</p>
@@ -876,7 +1249,7 @@ HTML = r"""<!DOCTYPE html>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 21a3 3 0 0 0 4 0"/></svg>
           Notifications <span aria-hidden="true"></span>
         </button>
-        <p id="alert-info">One sound when an agent finishes or needs input.</p>
+        <p id="alert-info">Grok Build only: one sound on completion or input.</p>
         <button id="alert-test" aria-label="Send test notification">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12"/></svg>
           Test notification
@@ -886,6 +1259,21 @@ HTML = r"""<!DOCTYPE html>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
           Dark mode <span aria-hidden="true"></span>
         </button>
+        <button id="usage-switch" class="setting" role="switch" aria-checked="false" aria-controls="usage">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+          RAM &amp; CPU <span aria-hidden="true"></span>
+        </button>
+        <div id="usage" hidden>
+          <p id="usage-caption"></p>
+          <div id="usage-values" hidden>
+            <table aria-label="Running apps, including their helper processes">
+              <thead><tr><th>App</th><th title="Summed resident memory">RAM</th><th>CPU</th></tr></thead>
+              <tbody></tbody>
+              <tfoot></tfoot>
+            </table>
+            <small>100% CPU = 1 core</small>
+          </div>
+        </div>
       </div>
       <div class="connection" title="Refreshes every 3 seconds">
         <div class="sync" id="sync"><span role="status" id="connection">Connecting…</span></div>
@@ -898,16 +1286,24 @@ HTML = r"""<!DOCTYPE html>
           <h1>Agent board</h1>
           <p id="counts">Loading sessions…</p>
         </div>
-        <label class="search">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-          <input type="search" id="search" placeholder="Search sessions, chats and prompts" aria-label="Search all local sessions, paths, chat titles and prompts" aria-keyshortcuts="/" autocomplete="off" maxlength="200">
-          <kbd>/</kbd>
-        </label>
+        <div class="app-picker">
+          <select id="source" aria-label="Filter by app">
+            <option value="all">All apps</option>
+            <option value="grok">Grok Build</option>
+            <option value="claude">Claude Code</option>
+            <option value="vscode">VS Code</option>
+          </select>
+          <label class="search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input type="search" id="search" placeholder="Search sessions, chats and prompts" aria-label="Search local sessions, paths, chat titles and prompts" aria-keyshortcuts="/" autocomplete="off" maxlength="200">
+            <kbd>/</kbd>
+          </label>
+        </div>
       </div>
       <div class="workspace">
         <div class="board">
           <div class="columns" aria-hidden="true">
-            <span>Session</span><span id="unit">Tabs</span><span>Last activity</span><span>Actions</span>
+            <span>Session</span><span>Chats</span><span>Last activity</span><span>Actions</span>
           </div>
           <div id="root"></div>
           <div class="empty" id="empty"><span role="status">Loading sessions…</span><button hidden id="reset">Clear filters</button></div>
@@ -938,6 +1334,7 @@ HTML = r"""<!DOCTYPE html>
                   <span></span>
                 </span>
               </span>
+              <span class="session-app"></span>
               <span class="match-info" hidden></span>
             </span>
           </button>
@@ -946,7 +1343,8 @@ HTML = r"""<!DOCTYPE html>
         <span class="activity"></span>
         <div class="actions">
           <button class="btn-open" data-action="open" title="Open in Grok Build"><span>Open in Grok Build</span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+            <svg class="external" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+            <svg class="copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg>
           </button>
           <button type="button" class="inactivity" data-action="info" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
@@ -971,6 +1369,7 @@ themeButton.onclick = () => {
 };
 const root = $("#root");
 const search = $("#search");
+const source = $("#source");
 const inspector = $("#inspector"), panel = $(".tabs");
 const rows = new Map();
 const showHistory = new URLSearchParams(location.search).get("all") === "1";
@@ -1129,14 +1528,13 @@ function filterRows() {
   if (selected && (!selected.isConnected || selected.hidden)) closeDetails(false);
   root.style.setProperty("--rows", Math.max(shown, 1));
   const total = filter !== "all" ? `${shown} of ${sessions.length}` : shown;
-  text($("#counts"), query
-    ? `Global search · ${total} session${sessions.length === 1 ? "" : "s"} · ${tabs} chat${tabs === 1 ? "" : "s"} · ${matches} matching prompt${matches === 1 ? "" : "s"}`
-    : `${total} ${showHistory ? "saved " : sessions.some(s => s.saved) ? "" : "open "}session${sessions.length === 1 ? "" : "s"} · ${tabs} agent tab${tabs === 1 ? "" : "s"}`);
+  const countLabel = `${total} session${sessions.length === 1 ? "" : "s"} · ${tabs} chat${tabs === 1 ? "" : "s"}`;
+  text($("#counts"), query ? `${countLabel} · ${matches} matching prompt${matches === 1 ? "" : "s"}` : countLabel);
   $("#empty").hidden = shown !== 0;
-  $("#reset").hidden = !query && filter === "all";
+  $("#reset").hidden = !query && filter === "all" && source.value === "all";
   if (!shown) text($("#empty span"), filter === "unread" ? "No unread alerts in this view." :
     sessions.length ? "No sessions updated in the last 15 minutes." :
-    query ? "No matching sessions, chat titles or prompts." : "No sessions with agent tabs found.");
+    query ? "No matching sessions, chat titles or prompts." : "No local chats found for this view.");
 }
 
 function renderIndex(data) {
@@ -1144,7 +1542,6 @@ function renderIndex(data) {
   loaded = true;
   root.hidden = false;
   root.classList.toggle("searching", !!query);
-  text($("#unit"), query ? "Chats" : "Tabs");
   const ids = new Set(sessions.map(s => s.workspace_id));
   for (const [id, row] of rows) {
     if (!ids.has(id)) {
@@ -1159,11 +1556,23 @@ function renderIndex(data) {
     if (!row) {
       row = $("#row").content.firstElementChild.cloneNode(true);
       row.dataset.id = id;
-      row.dataset.path = s.path;
-      row.querySelector(".session-label").textContent = s.session;
-      row.querySelector(".btn-toggle").title = s.path;
-      row.querySelector(".btn-open").setAttribute("aria-label", `Open in Grok Build: ${s.session}`);
+      row.dataset.source = id.startsWith("claude:") ? "claude" : id.startsWith("vscode:") ? "vscode" : "grok";
+      text(row.querySelector(".session-app"), s.label || s.app);
       rows.set(id, row);
+    }
+    // Copilot can assign a title after the first prompt has already appeared.
+    row.dataset.path = s.path;
+    text(row.querySelector(".session-label"), s.session);
+    row.querySelector(".btn-toggle").title = s.path || s.session;
+    const open = row.querySelector(".btn-open");
+    const action = s.resume ? "Copy resume" : s.path ? `Open in ${s.app}` : "Show VS Code";
+    text(open.querySelector("span"), action);
+    open.title = s.resume ? "Copy Claude Code resume command" : action;
+    open.setAttribute("aria-label", `${open.title}: ${s.session}`);
+    open.hidden = row.dataset.source === "claude" && !s.resume;
+    if (row === selected) {
+      text($("#detail-name"), s.session);
+      text($("#inspector .path"), s.path || "VS Code · Copilot Chat");
     }
     if (root.children[index] !== row) root.insertBefore(row, root.children[index] || null);
     row.classList.toggle("current", s.current);
@@ -1188,7 +1597,7 @@ function renderIndex(data) {
     const number = row.querySelector(".number");
     text(number, s.agent_count);
     number.classList.toggle("single", s.agent_count === 1);
-    number.title = `${s.live_count} of ${s.agent_count} ${query ? "chats" : "tabs"} updated in the last 15 minutes`;
+    number.title = `${s.live_count} of ${s.agent_count} chats updated in the last 15 minutes`;
     const activity = row.querySelector(".activity");
     text(activity, ago(s.updated_at));
     activity.title = timestamp(s.updated_at);
@@ -1232,7 +1641,9 @@ async function refreshDetail() {
   panel.setAttribute("aria-busy", "true");
   if (!panel.childElementCount) panel.innerHTML = '<div class="loading">Loading agent tabs…</div>';
   try {
-    const data = await getJSON("/api/session?" + new URLSearchParams({id: selected.dataset.id, q: query}));
+    const data = await getJSON("/api/session?" + new URLSearchParams({
+      id: selected.dataset.id, q: query, all: showHistory || source.value !== "all" ? "1" : "0"
+    }));
     if (id !== detailRequest) return;
     const html = renderAgents(data.agents);
     if (html !== panel.lastHTML) {
@@ -1279,7 +1690,7 @@ root.addEventListener("click", async event => {
     row.classList.add("expanded");
     button.setAttribute("aria-expanded", true);
     text($("#detail-name"), row.querySelector(".session-label").textContent);
-    text($("#inspector .path"), row.dataset.path);
+    text($("#inspector .path"), row.dataset.path || "VS Code · Copilot Chat");
     inspector.hidden = false;
     if (matchMedia("(max-width: 760px)").matches) $("#close-details").focus();
     refreshDetail();
@@ -1288,17 +1699,23 @@ root.addEventListener("click", async event => {
   if (button.dataset.action !== "open") return;
   button.disabled = true;
   try {
-    const result = await getJSON("/api/open?path=" + encodeURIComponent(row.dataset.path));
-    toast(result.ok ? `Opening ${row.querySelector(".session-label").textContent}…` : result.error);
+    if (row.dataset.source === "claude") {
+      const session = sessions.find(s => s.workspace_id === row.dataset.id);
+      await navigator.clipboard.writeText(session.resume);
+      toast("Resume command copied. Paste it in your terminal.");
+      return;
+    }
+    const result = await getJSON("/api/open?" + new URLSearchParams({path: row.dataset.path, source: row.dataset.source}));
+    toast(result.ok ? `Opening ${row.dataset.path ? row.querySelector(".session-label").textContent : "VS Code"}…` : result.error);
   } catch {
-    toast("Could not open Grok Build. Check the local board server.");
+    toast(row.dataset.source === "claude" ? "Could not copy the resume command." : "Could not open the workspace.");
   } finally {
     button.disabled = false;
   }
 });
-function changeQuery() {
+function changeQuery(force=false) {
   const next = search.value.trim();
-  if (next === query) return;
+  if (!force && next === query) return;
   query = next;
   requestId++;
   clearTimeout(timer);
@@ -1311,7 +1728,12 @@ function changeQuery() {
   $("#empty").hidden = true;
   timer = setTimeout(tick, query ? 250 : 0);
 }
-search.addEventListener("input", changeQuery);
+search.addEventListener("input", () => changeQuery());
+source.onchange = () => {
+  closeDetails(false);
+  filter = "all";
+  changeQuery(true);
+};
 for (const button of document.querySelectorAll(".filters button")) {
   button.onclick = () => {
     filter = button.id;
@@ -1323,7 +1745,8 @@ for (const button of document.querySelectorAll(".filters button")) {
 $("#reset").onclick = () => {
   search.value = "";
   filter = "all";
-  changeQuery();
+  source.value = "all";
+  changeQuery(true);
   filterRows();
   search.focus();
 };
@@ -1334,11 +1757,60 @@ document.addEventListener("keydown", event => {
   }
 });
 
+const usageKey = "grok-board-resource-usage";
+const usageSwitch = $("#usage-switch"), usagePanel = $("#usage");
+let usageTimer, usageRevision = 0;
+
+function usageRow(name, stats) {
+  const gb = stats.ram_bytes / 1e9;
+  const memory = gb >= 1 ? `${gb.toFixed(2)} GB` : `${Math.round(gb * 1000)} MB`;
+  return `<tr><th scope="row">${esc(name)}</th><td>${memory}</td><td>${stats.cpu_percent.toFixed(1)}%</td></tr>`;
+}
+async function refreshUsage(revision) {
+  try {
+    const data = await getJSON("/api/usage", 4000);
+    if (revision !== usageRevision) return;
+    const running = Object.entries(data.apps).filter(([, stats]) => stats.process_count);
+    $("#usage tbody").innerHTML = running.map(([name, stats]) => usageRow(name, stats)).join("");
+    $("#usage tfoot").innerHTML = running.length > 1 ? usageRow("Total", data) : "";
+    $("#usage-caption").hidden = !!data.process_count;
+    text($("#usage-caption"), "No supported apps running");
+    $("#usage-values").hidden = !data.process_count;
+  } catch {
+    if (revision !== usageRevision) return;
+    $("#usage-values").hidden = true;
+    $("#usage-caption").hidden = false;
+    text($("#usage-caption"), "Usage unavailable · Retrying…");
+  } finally {
+    if (revision === usageRevision) usageTimer = setTimeout(() => refreshUsage(revision), 3000);
+  }
+}
+function setUsage(enabled) {
+  clearTimeout(usageTimer);
+  ++usageRevision;
+  usageSwitch.setAttribute("aria-checked", enabled);
+  usagePanel.hidden = !enabled;
+  if (!enabled || document.hidden) return;
+  $("#usage-values").hidden = true;
+  $("#usage-caption").hidden = false;
+  text($("#usage-caption"), "Reading usage…");
+  refreshUsage(usageRevision);
+}
+usageSwitch.onclick = () => {
+  setUsage(usagePanel.hidden);
+  try { localStorage.setItem(usageKey, usagePanel.hidden ? "off" : "on"); } catch { /* In-page only. */ }
+};
+window.addEventListener("storage", event => {
+  if (event.key === usageKey) setUsage(event.newValue === "on");
+});
+document.addEventListener("visibilitychange", () => setUsage(!usagePanel.hidden));
+try { setUsage(localStorage.getItem(usageKey) === "on"); } catch { /* Off by default. */ }
+
 async function tick() {
   const id = ++requestId;
   const revision = alertRevision;
   try {
-    const params = new URLSearchParams({all: showHistory ? "1" : "0", q: query});
+    const params = new URLSearchParams({all: showHistory ? "1" : "0", q: query, source: source.value});
     const data = await getJSON("/api/sessions?" + params, query ? 30000 : 8000);
     if (id !== requestId) return;
     renderIndex(data);
@@ -1446,9 +1918,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/usage":
+            try:
+                usage = resource_usage()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._json(503, {"error": "Resource usage unavailable"})
+                return
+            self._json(200, usage)
+            return
+
         if path == "/api/sessions":
             include_all = (qs.get("all") or [""])[0] == "1"
-            self._json(200, session_index(include_all=include_all, query=qs.get("q", [""])[0].strip()))
+            self._json(200, session_index(include_all=include_all, query=qs.get("q", [""])[0].strip(),
+                                          source=qs.get("source", ["all"])[0]))
             return
 
         if path == "/api/session":
@@ -1456,7 +1938,7 @@ class Handler(BaseHTTPRequestHandler):
             if not wid:
                 self._json(400, {"error": "id required"})
                 return
-            detail = session_detail(wid, query=qs.get("q", [""])[0].strip())
+            detail = session_detail(wid, query=qs.get("q", [""])[0].strip(), history=qs.get("all") == ["1"])
             if not detail:
                 self._json(404, {"error": "session not found"})
                 return
@@ -1464,15 +1946,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/open":
-            folder = unquote((qs.get("path") or [""])[0])
-            if not folder:
+            folder = (qs.get("path") or [""])[0]
+            vscode = qs.get("source") == ["vscode"]
+            if not folder and not vscode:
                 self._json(400, {"error": "path required"})
                 return
-            # only allow absolute paths under home (safety)
-            p = Path(folder).expanduser().resolve()
-            home = HOME.resolve()
-            if not str(p).startswith(str(home)):
+            p = Path(folder).expanduser().resolve() if folder else None
+            if p is not None and not p.is_relative_to(HOME.resolve()):
                 self._json(403, {"error": "path outside home"})
+                return
+            if vscode:
+                if p is not None and not p.is_dir():
+                    self._json(404, {"error": "Folder not found"})
+                    return
+                command = ["/usr/bin/open", "-a", "Visual Studio Code"]
+                if p is not None:
+                    command.append(str(p))
+                try:
+                    subprocess.run(command, timeout=5, check=True, stderr=subprocess.DEVNULL)
+                    self._json(200, {"ok": True})
+                except (OSError, subprocess.SubprocessError):
+                    self._json(503, {"error": "Could not open VS Code"})
                 return
             self._json(200, open_in_grok_build(str(p)))
             return
@@ -1494,9 +1988,9 @@ def main() -> None:
     CURRENT_PATH = Path(args.current).expanduser().resolve() if args.current else None
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     threading.Thread(target=alerts.run, daemon=True, name="agent-alerts").start()
-    print(f"Grok Build board → http://{args.host}:{args.port}")
+    print(f"Local agent board → http://{args.host}:{args.port}")
     print(f"Current session path → {CURRENT_PATH}")
-    print("Select a session to view agent tabs or Open in Grok Build to switch sessions.")
+    print("Select a session to view its chats.")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
