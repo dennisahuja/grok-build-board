@@ -30,10 +30,19 @@ case "${1:-start}" in
       rm -f "$PIDFILE"
       echo "Stopped Grok Build board."
     else
-      # fall back: anything on the port
-      if lsof -ti:"$PORT" >/dev/null 2>&1; then
-        lsof -ti:"$PORT" | xargs kill 2>/dev/null || true
-        echo "Stopped process on port $PORT."
+      # Fall back to the listener on the port, but only if it serves this board from server.py.
+      stopped=0
+      if curl -fsS --max-time 1 "$URL" 2>/dev/null | grep -q '<title>Local agent board</title>'; then
+        for pid in $(lsof -ti tcp:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+          if ps -o command= -p "$pid" 2>/dev/null | grep -q 'server\.py'; then
+            kill "$pid" 2>/dev/null && stopped=1
+          fi
+        done
+      fi
+      if [[ "$stopped" == 1 ]]; then
+        echo "Stopped Grok Build board on port $PORT."
+      elif lsof -ti tcp:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "Port $PORT is used by another program; left it running."
       else
         echo "Board was not running."
       fi

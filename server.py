@@ -21,7 +21,7 @@ import time
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from uuid import uuid4
 
 HOME = Path.home()
@@ -757,8 +757,8 @@ def session_index(include_all: bool = False, query: str = "", source: str = "all
                     "agent_count": len(ws["selected"]),
                     "live_count": live_n,
                     "updated_at": newest,
-                    "open_url": f"/api/open?path={ws['path']}",
-                    "detail_url": f"/api/session?id={ws['workspace_id']}",
+                    "open_url": "/api/open?" + urlencode({"path": ws["path"]}),
+                    "detail_url": "/api/session?" + urlencode({"id": ws["workspace_id"]}),
                 }
             )
     finally:
@@ -1429,7 +1429,7 @@ function renderAlerts(enabled) {
 }
 async function postNotification(payload) {
   const response = await fetch("/api/notifications", {
-    method: "POST", headers: {"Content-Type": "application/json"},
+    method: "POST", headers: {"Content-Type": "application/json", "X-Board-Request": "1"},
     body: JSON.stringify(payload), signal: AbortSignal.timeout(8000)
   });
   if (!response.ok) throw new Error();
@@ -1611,7 +1611,8 @@ function renderIndex(data) {
 }
 
 async function getJSON(url, timeout=8000) {
-  const response = await fetch(url, {cache: "no-store", signal: AbortSignal.timeout(timeout)});
+  const response = await fetch(url, {cache: "no-store", headers: {"X-Board-Request": "1"},
+                                     signal: AbortSignal.timeout(timeout)});
   if (!response.ok) throw new Error("Request failed");
   return response.json();
 }
@@ -1842,7 +1843,34 @@ tick();
 """
 
 
+# Only these hosts may serve the board. Anything else could expose private chat history.
+LOCAL_HOSTS = ("127.0.0.1", "localhost")
+# Static headers for every response: no framing (clickjacking), no MIME sniffing, no referrers.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self) -> None:
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
+        super().end_headers()
+
+    def _host_allowed(self) -> bool:
+        # DNS rebinding: a hostile page can point its own hostname at 127.0.0.1 and then
+        # read the board as "same origin". The browser still sends that hostname in Host.
+        port = self.server.server_port
+        return self.headers.get("Host") in {f"{h}:{port}" for h in LOCAL_HOSTS}
+
+    def _api_request_allowed(self) -> bool:
+        # Cross-site pages can't add a custom header without a CORS preflight, which this
+        # server never approves. That blocks <img src="/api/open?...">-style requests.
+        return self.headers.get("X-Board-Request") == "1"
+
     def log_message(self, fmt: str, *args) -> None:
         msg = args[0] if args else ""
         if isinstance(msg, str) and "/api/" in msg:
@@ -1863,8 +1891,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         host = self.headers.get("Host")
-        port = self.server.server_port
-        if (host not in (f"127.0.0.1:{port}", f"localhost:{port}") or
+        if (not self._host_allowed() or not self._api_request_allowed() or
                 self.headers.get("Origin") != f"http://{host}" or
                 self.headers.get_content_type() != "application/json"):
             self.send_error(403)
@@ -1897,6 +1924,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+
+        if not self._host_allowed():
+            self.send_error(403, "Open the board at http://127.0.0.1 or http://localhost")
+            return
+        if path.startswith("/api/") and not self._api_request_allowed():
+            self.send_error(403)
+            return
 
         if path in ("/", "/index.html"):
             body = HTML.encode("utf-8")
@@ -1985,6 +2019,8 @@ def main() -> None:
         help="Path marked as the current Grok Build session (default: cwd)",
     )
     args = ap.parse_args()
+    if args.host not in LOCAL_HOSTS:
+        ap.error("the board serves private chat history; --host must be 127.0.0.1 or localhost")
     CURRENT_PATH = Path(args.current).expanduser().resolve() if args.current else None
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     threading.Thread(target=alerts.run, daemon=True, name="agent-alerts").start()

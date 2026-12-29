@@ -1,6 +1,10 @@
-# Local agent board v2.3
+# Local agent board v2.3.1
 
-**Grok Build, Claude Code, and VS Code Chat**
+**Grok Build, Claude Code, and VS Code Chat**: one local page that shows every coding-agent session on your Mac, pings you when an agent finishes or needs approval, and searches your past prompts. One Python file, standard library only, nothing leaves your machine.
+
+[![tests](https://github.com/dennisahuja/grok-build-board/actions/workflows/tests.yml/badge.svg)](https://github.com/dennisahuja/grok-build-board/actions/workflows/tests.yml)
+
+![Agent board: sessions from Grok Build, Claude Code and VS Code, unread alerts, the agent detail panel and live RAM & CPU (demo data)](docs/board.png)
 
 - **All apps** shows open Grok Build sessions, live Claude Code sessions, and VS Code chats updated in the last 15 minutes. Select **VS Code** or use global search to find older chats, including Copilot chats started without a folder.
 - Click a session name or its chevron to show the workspace path and agent tabs beside the list. Click again or press **Esc** to close. On phones, use **×** to return to the list.
@@ -46,6 +50,39 @@ bash start.sh
 ```
 
 This opens http://127.0.0.1:8787/ in your browser. Run the same command after a reboot. Use `bash start.sh status` to check the board. If the port is occupied, use `GROK_BOARD_PORT=8788 bash start.sh`. Set `GROK_BOARD_CURRENT` to an absolute workspace path before launching to mark that workspace as Current. No machine-specific workspace is pinned by default.
+
+## Try it with demo data
+
+No Grok Build, Claude Code or VS Code history? Run the board against a throwaway demo home instead. It never touches your real data:
+
+```bash
+python3 tools/demo_data.py /tmp/board-demo
+HOME=/tmp/board-demo python3 server.py --port 8790
+```
+
+Then open http://127.0.0.1:8790/. Press `/` and search for `private link` to try separator-insensitive search.
+
+<p><img src="docs/search.png" alt="Global search for 'private link' highlighting PrivateLink in an older prompt (demo data)" width="68%"> <img src="docs/phone.png" alt="Phone layout (demo data)" width="23%"></p>
+
+## Security
+
+The board shows your private prompt history, so it only talks to your own browser on your own Mac:
+
+- It binds to `127.0.0.1` and refuses to start on any other address.
+- Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. This blocks **DNS rebinding**, where a web page points its own hostname at 127.0.0.1 and then reads the board as if it were the same site.
+- Every `/api/` request must carry an `X-Board-Request: 1` header. Another site can't add that header without a CORS preflight, and the board never approves one, so a page can't trigger **Open in…** or read data with an `<img>` or `fetch` call.
+- The settings endpoint also requires a matching `Origin` and a small JSON body. **Open in…** refuses paths outside your home folder. The page can't be framed.
+- Notifications pass chat titles to `osascript` as arguments, never as AppleScript source.
+
+Versions before 2.3.1 didn't check `Host` or the custom header on read requests. Please upgrade.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests build demo data in a temporary HOME, run the real HTTP server and cover the security checks, all three chat sources, search, alerts and resource parsing. CI runs them on Python 3.9 (the macOS system Python) and 3.13.
 
 ## Optional zsh shortcut
 
