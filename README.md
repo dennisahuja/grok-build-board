@@ -1,5 +1,7 @@
 # Local agent board v2.3.1
 
+> **Now also at [local-agent-board](https://github.com/dennisahuja/local-agent-board).** The board covers Grok Build, Claude Code and VS Code/Copilot, so new releases (2.4+) ship there under a name that fits. This repo stays up for existing links and users; your settings carry over if you switch.
+
 **Grok Build, Claude Code, and VS Code Chat**: one local page that shows every coding-agent session on your Mac, pings you when an agent finishes or needs approval, and searches your past prompts. One Python file, standard library only, nothing leaves your machine.
 
 [![tests](https://github.com/dennisahuja/grok-build-board/actions/workflows/tests.yml/badge.svg)](https://github.com/dennisahuja/grok-build-board/actions/workflows/tests.yml)
