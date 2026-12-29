@@ -13,19 +13,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.9 is the Python that ships with macOS; uv still provides it after its EOL.
           - os: ubuntu-latest
             python: "3.9"
           - os: macos-latest
             python: "3.13"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
       - name: Compile
-        run: python -m py_compile server.py tools/demo_data.py
+        run: uv run --no-project --python ${{ matrix.python }} python -m py_compile server.py tools/demo_data.py
       - name: Shell syntax
         run: bash -n start.sh
       - name: Tests
-        run: python -m unittest discover -s tests -v
+        run: uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -v
